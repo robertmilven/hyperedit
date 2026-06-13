@@ -743,6 +743,112 @@ function formatTimestamp(seconds) {
   return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
 
+// AI "Suggest Edits" — analyze the session video and return an approvable edit plan (EDL).
+// Layer 1: silencedetect -> dead-air cut edits (auto-safe). Layer 2: Gemini (audio) -> hook score
+// + emphasis punch-in zoom moments. Returns { success, edl } for the Auto-Edit panel to approve+apply.
+async function handleSessionSuggestEdits(req, res, sessionId) {
+  const session = getSession(sessionId);
+  if (!session) {
+    res.writeHead(404, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+    res.end(JSON.stringify({ error: 'Session not found' }));
+    return;
+  }
+  const jobId = sessionId;
+  const audioPath = join(session.dir, `suggest-audio-${Date.now()}.mp3`);
+  try {
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      res.writeHead(400, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+      res.end(JSON.stringify({ error: 'GEMINI_API_KEY not configured in .dev.vars' }));
+      return;
+    }
+    console.log(`\n[${jobId}] === SUGGEST EDITS ===`);
+
+    // Resolve video path (legacy currentVideo, else first non-AI video asset) — same logic as chapters
+    let videoPath = session.currentVideo;
+    if (!videoPath || !existsSync(videoPath)) {
+      if (session.assets && session.assets.size > 0) {
+        for (const [, asset] of session.assets) {
+          if (asset.type === 'video' && !asset.aiGenerated && existsSync(asset.path)) { videoPath = asset.path; break; }
+        }
+        if (!videoPath || !existsSync(videoPath)) {
+          for (const [, asset] of session.assets) {
+            if (asset.type === 'video' && existsSync(asset.path)) { videoPath = asset.path; break; }
+          }
+        }
+      }
+    }
+    if (!videoPath || !existsSync(videoPath)) {
+      res.writeHead(400, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+      res.end(JSON.stringify({ error: 'No video found in session. Please upload a video first.' }));
+      return;
+    }
+    const duration = await getVideoDuration(videoPath);
+    console.log(`[${jobId}] Analyzing ${videoPath} (${duration.toFixed(1)}s)`);
+
+    // --- Layer 1: dead-air (silencedetect) -> cut edits (auto-safe) ---
+    const silences = await detectSilence(videoPath, jobId, { silenceThreshold: -40, minSilenceDuration: 0.6 });
+    const MARGIN = 0.15;
+    const cutEdits = [];
+    for (const s of silences) {
+      const cs = s.start + MARGIN, ce = s.end - MARGIN;
+      if (ce - cs < 0.4) continue;
+      cutEdits.push({ type: 'cut', start: +cs.toFixed(2), end: +ce.toFixed(2),
+        reason: `${(ce - cs).toFixed(1)}s of dead air / silence`, rule: 'cut-dead-air', auto: true, params: {} });
+    }
+
+    // --- Layer 2: Gemini (audio) -> hook score + emphasis zoom moments ---
+    await runFFmpeg(['-y', '-i', videoPath, '-vn', '-acodec', 'libmp3lame', '-ab', '64k', '-ar', '16000', '-ac', '1', audioPath], jobId);
+    const audioBase64 = readFileSync(audioPath).toString('base64');
+    const ai = new GoogleGenAI({ apiKey });
+    const gResp = await ai.models.generateContent({
+      model: 'gemini-2.0-flash',
+      contents: [{ role: 'user', parts: [
+        { inlineData: { mimeType: 'audio/mp3', data: audioBase64 } },
+        { text: `You are a senior short-form video editor. This audio is from a ${duration.toFixed(1)}s video.
+Return ONLY valid JSON with this exact shape:
+{"hook_score": <0-10 how strongly the first 3 seconds grab attention>,
+ "hook_note": "<one short sentence on the opening>",
+ "zooms": [{"t": <seconds>, "reason": "<why a punch-in zoom helps here>"}]}
+Rules: zooms only on genuine vocal emphasis or the most important lines (max 6), spaced >=4s apart, none in the last 1 second.` }
+      ]}],
+      config: { responseMimeType: 'application/json' }
+    });
+    let g = {};
+    try { g = JSON.parse(gResp.text || '{}'); }
+    catch { const m = (gResp.text || '').match(/\{[\s\S]*\}/); g = m ? JSON.parse(m[0]) : {}; }
+
+    const zoomEdits = (g.zooms || [])
+      .filter(z => z && typeof z.t === 'number' && z.t < duration - 1)
+      .slice(0, 6)
+      .map(z => ({ type: 'zoom', start: +(+z.t).toFixed(2), end: +Math.min(z.t + 1.5, duration).toFixed(2),
+        reason: z.reason || 'vocal emphasis — punch-in', rule: 'zoom-on-emphasis', auto: false, params: { scale: 1.15 } }));
+
+    // --- assemble EDL ---
+    const edits = [...cutEdits, ...zoomEdits].sort((a, b) => a.start - b.start)
+      .map((e, i) => ({ id: `e${String(i + 1).padStart(3, '0')}`, approved: null, ...e }));
+    const cutSecs = cutEdits.reduce((s, e) => s + (e.end - e.start), 0);
+    const edl = {
+      duration: +duration.toFixed(2),
+      summary: {
+        cuts: cutEdits.length, zooms: zoomEdits.length,
+        hook_score: (typeof g.hook_score === 'number' ? g.hook_score : null),
+        hook_note: g.hook_note || '',
+        estimated_final_duration: +Math.max(0, duration - cutSecs).toFixed(1)
+      },
+      edits
+    };
+    try { const { unlink } = await import('fs/promises'); await unlink(audioPath); } catch {}
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+    res.end(JSON.stringify({ success: true, edl }));
+    console.log(`[${jobId}] Suggested ${edits.length} edits (${cutEdits.length} cuts, ${zoomEdits.length} zooms, hook ${edl.summary.hook_score}/10)`);
+  } catch (error) {
+    console.error(`[${jobId}] suggest-edits error:`, error);
+    res.writeHead(500, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+    res.end(JSON.stringify({ error: error instanceof Error ? error.message : 'Failed to suggest edits' }));
+  }
+}
+
 // Generate chapters from video using AI
 async function handleGenerateChapters(req, res) {
   const jobId = randomUUID();
@@ -7664,6 +7770,8 @@ const server = http.createServer(async (req, res) => {
       await handleSessionRemoveDeadAir(req, res, sessionId);
     } else if (req.method === 'POST' && action === 'chapters') {
       await handleSessionChapters(req, res, sessionId);
+    } else if (req.method === 'POST' && action === 'suggest-edits') {
+      await handleSessionSuggestEdits(req, res, sessionId);
     } else if (req.method === 'DELETE' && !action) {
       handleSessionDelete(req, res, sessionId);
     }
